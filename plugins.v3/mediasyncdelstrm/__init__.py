@@ -1,4 +1,6 @@
 import os
+import re
+import posixpath
 import shutil
 import time
 from pathlib import Path
@@ -26,7 +28,7 @@ class MediaSyncDelStrm(_PluginBase):
     # 插件图标
     plugin_icon = ""
     # 插件版本
-    plugin_version = "10.0.0"
+    plugin_version = "10.0.1"
     # 插件作者
     plugin_author = "Armanizz"
     # 作者主页
@@ -315,7 +317,9 @@ class MediaSyncDelStrm(_PluginBase):
                                                     'emby:/data/A.mp4,'
                                                     'moviepilot:/mnt/link/A.mp4。'
                                                     '路径映射填/data:/mnt/link。'
-                                                    '不正确配置会导致查询不到转移记录！（路径一样可不填）'
+                                                    '路径一样可不填；不同库应分别配置映射。'
+                                                    '电影和单集支持映射后同路径同文件名的STRM后缀差异。'
+                                                    '无法确认版本路径时跳过删除，避免误删其他版本。'
                                         }
                                     }
                                 ]
@@ -793,15 +797,11 @@ class MediaSyncDelStrm(_PluginBase):
             logger.error(f"{media_name} 同步删除失败，未获取到媒体类型，请检查媒体是否刮削")
             return
 
-        media_path = str(media_path).replace("\\", "/")
-        # 处理路径映射 (处理同一媒体多分辨率的情况)
-        if self._library_path:
-            paths = self._library_path.split("\n")
-            for path in paths:
-                sub_paths = path.split(":")
-                if len(sub_paths) < 2:
-                    continue
-                media_path = media_path.replace(sub_paths[0], sub_paths[1]).replace('\\', '/')
+        # 先按完整目录边界应用一次最长路径映射，再校验删除范围。
+        media_path = self.__map_media_path(media_path)
+        if not self.__usable_target(media_path):
+            logger.warning(f"{media_name} 删除路径无效或映射不明确，跳过同步删除")
+            return
 
         # 兼容重新整理的场景
         if Path(media_path).exists():
@@ -842,6 +842,12 @@ class MediaSyncDelStrm(_PluginBase):
                 logger.warn(
                     f"当前转移记录 {transferhis.id} {title} {transferhis.media_source}:{transferhis.media_id} 与删除媒体{media_name}不符，防误删，暂不自动删除")
                 continue
+            # 所有删除入口均在数据库删除之前进行最终路径校验，
+            # 与是否开启删除源文件无关。查询结果只是候选记录。
+            if not self.__eligible(transferhis) or not self.__path_matches_scope(
+                    transferhis.dest, media_path, media_type, episode_num):
+                logger.warning(f"记录 {transferhis.id} 不在确认的删除范围内，跳过")
+                continue
             image = transferhis.image or image
             year = transferhis.year
 
@@ -856,9 +862,8 @@ class MediaSyncDelStrm(_PluginBase):
             if self._del_source:
                 target = self.__normalized_path(media_path)
                 dest = self.__normalized_path(transferhis.dest)
-                kind = str(media_type).lower()
-                group = kind in {"series", "season", "tv", "tvshow"} and not episode_num
-                if not dest or not (dest == target or (group and dest.startswith(target.rstrip("/") + "/"))):
+                group = self.__is_group_scope(media_type, episode_num)
+                if not dest or not (self.__is_descendant(dest, target) if group else dest == target):
                     logger.warning(f"History deleted but source file kept: path not verified for record {transferhis.id}")
                     continue
                 if getattr(transferhis, "src_storage", "local") != "local" or getattr(transferhis, "dest_storage", "local") != "local":
@@ -1020,34 +1025,133 @@ class MediaSyncDelStrm(_PluginBase):
 
     @staticmethod
     def __normalized_path(value):
-        if not value or not str(value).strip():
+        # Normalize both Emby Windows paths and MoviePilot POSIX paths, without
+        # resolving the filesystem (the deleted path may no longer exist).
+        if value is None:
             return ""
-        return os.path.normpath(str(value).replace("\\", "/"))
+        path = str(value).replace("\\", "/")
+        if not path or "\x00" in path or not path.strip() or ".." in path.split("/"):
+            return ""
+        if re.match(r"^[A-Za-z]:/", path):
+            return path[0].upper() + ":" + posixpath.normpath(path[2:])
+        if not path.startswith("/"):
+            return ""
+        # Do not confuse UNC shares with local POSIX paths.
+        if path.startswith("//") and not path.startswith("///"):
+            if len([part for part in path[2:].split("/") if part and part != "."]) < 2:
+                return ""
+        return posixpath.normpath(path)
+
+    @classmethod
+    def __usable_target(cls, value):
+        path = cls.__normalized_path(value)
+        if not path or path == "/" or re.fullmatch(r"[A-Z]:/", path):
+            return False
+        if path.startswith("//") and len(path[2:].split("/")) <= 2:
+            return False
+        return True
+
+    @classmethod
+    def __is_descendant(cls, value, parent):
+        path = cls.__normalized_path(value)
+        root = cls.__normalized_path(parent)
+        return bool(path and root and path != root and path.startswith(root.rstrip("/") + "/"))
+
+    def __map_media_path(self, value):
+        path = self.__normalized_path(value)
+        if not self.__usable_target(path):
+            return ""
+        if not self._library_path:
+            return path
+        matches = []
+        for line in self._library_path.splitlines():
+            if not line.strip():
+                continue
+            # Retain existing source:destination syntax, including drive letters.
+            match = re.fullmatch(r"((?:[A-Za-z]:)?[^:]+):((?:[A-Za-z]:)?[^:]+)", line.strip())
+            if not match:
+                logger.warning(f"无效媒体库路径映射：{line!r}")
+                return ""
+            source = self.__normalized_path(match.group(1).strip())
+            destination = self.__normalized_path(match.group(2).strip())
+            if not source or not destination:
+                logger.warning(f"无效媒体库路径映射：{line!r}")
+                return ""
+            if path == source or self.__is_descendant(path, source):
+                suffix = path[len(source.rstrip("/")):].lstrip("/")
+                target = self.__normalized_path(destination.rstrip("/") + "/" + suffix)
+                matches.append((len(source), target))
+        if not matches:
+            return path
+        longest = max(length for length, _ in matches)
+        targets = {target for length, target in matches if length == longest}
+        if len(targets) != 1:
+            logger.warning(f"媒体路径 {path} 命中冲突映射，跳过同步删除")
+            return ""
+        target = targets.pop()
+        logger.info(f"媒体库路径映射：{path} -> {target}")
+        return target
 
     @staticmethod
     def __eligible(row):
         # Never remove failure receipts owned by the V3 transfer task state machine.
         return getattr(row, "status", True) is True and not getattr(row, "transfer_task_id", None)
 
+    @staticmethod
+    def __is_group_scope(media_type, episode_num):
+        kind = str(getattr(media_type, "value", media_type)).strip().lower()
+        return kind in {"series", "season", "tv", "tvshow"} and episode_num in (None, "")
+
+    @classmethod
+    def __same_strm_stem(cls, dest, target):
+        dest = cls.__normalized_path(dest)
+        target = cls.__normalized_path(target)
+        if not dest or not target or dest == target:
+            return False
+        # Full path (including the library/version directory) must agree; only
+        # the final extension may differ, and one side must be a STRM file.
+        a, a_ext = posixpath.splitext(dest)
+        b, b_ext = posixpath.splitext(target)
+        return bool(a_ext and b_ext and a == b and
+                    (a_ext.lower() == ".strm" or b_ext.lower() == ".strm"))
+
+    @classmethod
+    def __path_matches_scope(cls, dest, target, media_type, episode_num):
+        dest = cls.__normalized_path(dest)
+        target = cls.__normalized_path(target)
+        if not dest or not cls.__usable_target(target):
+            return False
+        if cls.__is_group_scope(media_type, episode_num):
+            return cls.__is_descendant(dest, target)
+        return dest == target or cls.__same_strm_stem(dest, target)
+
     def __select_version(self, rows, media_path):
-        # Identity query only discovers candidates. It is not permission to delete all versions.
+        # Exact path first; then STRM extension-only compatibility. Never
+        # fall back to identity alone, even when only one candidate exists.
         target = self.__normalized_path(media_path)
-        if not target:
+        if not self.__usable_target(target):
             return []
         exact = [r for r in rows if self.__normalized_path(r.dest) == target]
         if exact:
             return exact
-        if Path(target).suffix.lower() == ".strm":
-            same_stem = [r for r in rows if r.dest and
-                         Path(self.__normalized_path(r.dest)).with_suffix("") == Path(target).with_suffix("")]
-            if len(same_stem) == 1:
-                return same_stem
-            if len(rows) == 1:
-                logger.info("STRM path differs; unique media identity candidate selected for history cleanup")
-                return rows
+        same_stem = [r for r in rows if self.__same_strm_stem(r.dest, target)]
+        distinct = {self.__normalized_path(r.dest) for r in same_stem}
+        if len(distinct) == 1:
+            return same_stem
         if rows:
-            logger.warning("No unambiguous version matches deletion path; skip to prevent accidental deletion")
+            logger.warning(f"删除路径 {target} 无法唯一确认版本，跳过整理记录删除")
         return []
+
+    def __select_directory(self, rows, media_path):
+        target = self.__normalized_path(media_path)
+        if not self.__usable_target(target):
+            return []
+        selected = [r for r in rows if self.__is_descendant(r.dest, target)]
+        if len(selected) != len(rows):
+            logger.info(f"目录范围过滤：{target}，保留其他路径的 {len(rows) - len(selected)} 条候选记录")
+        if rows and not selected:
+            logger.warning(f"删除目录 {target} 未匹配到整理记录，请检查媒体库路径映射")
+        return selected
 
     def __get_transfer_his(self, media_type: str, media_name: str, media_path: str,
                            tmdb_id: int, season_num: str, episode_num: str):
@@ -1068,6 +1172,9 @@ class MediaSyncDelStrm(_PluginBase):
                 (kind in {"movie", "mov"} and (season is not None or episode is not None))):
             logger.warning(f"{media_name}: incomplete or inconsistent deletion scope; skipped")
             return "", []
+        if not self.__usable_target(media_path):
+            logger.warning(f"{media_name} 删除路径无效，跳过")
+            return "", []
         identity = str(tmdb_id or "").strip()
         valid_id = identity.isascii() and identity.isdigit() and int(identity) > 0
         if valid_id:
@@ -1076,7 +1183,7 @@ class MediaSyncDelStrm(_PluginBase):
             msg = f"\u7535\u5f71 {media_name} {identity}"
             if not valid_id:
                 return msg, []
-            # Read candidates by identity; delete only the exact/unique selected version.
+            # Read candidates by identity; confirm the selected version by path.
             rows = self._transferhis.get_by(media_source=MediaSource.TMDB,
                                             media_id=identity, mtype=MediaType.MOVIE.value,
                                             match_all_versions=True)
@@ -1090,12 +1197,15 @@ class MediaSyncDelStrm(_PluginBase):
             # Legacy Emby season notifications can lack a series TMDB ID.
             # The V3 prefix query is followed by a literal directory-boundary check.
             root = self.__normalized_path(media_path)
-            if kind != "season" or not root or root in {"/", "."}:
+            if kind != "season" or not self.__usable_target(root):
                 return msg, []
             rows = self._transferhis.get_by(mtype=MediaType.TV.value, season=f"S{season}", dest=root) or []
-            rows = [r for r in rows if self.__normalized_path(r.dest).startswith(root.rstrip("/") + "/")]
-            keys = {(str(r.media_source), str(r.media_id)) for r in rows}
-            if len(keys) != 1 or not rows or not rows[0].media_id or str(rows[0].media_source) != MediaSource.TMDB.value:
+            rows = self.__select_directory(rows, root)
+            keys = {(str(getattr(r.media_source, "value", r.media_source)), str(r.media_id)) for r in rows}
+            if len(keys) != 1:
+                return msg, []
+            source, identity = next(iter(keys))
+            if source != MediaSource.TMDB.value or not identity.isascii() or not identity.isdigit() or int(identity) <= 0:
                 return msg, []
             return msg, [r for r in rows if self.__eligible(r)]
         kwargs = dict(media_source=MediaSource.TMDB, media_id=identity, mtype=MediaType.TV.value)
@@ -1103,10 +1213,14 @@ class MediaSyncDelStrm(_PluginBase):
             kwargs["season"] = f"S{season}"
         rows = self._transferhis.get_by(**kwargs) or []
         if episode is not None:
-            # V3's episode query requires an exact path. Query the season first and
-            # then filter exact episode values, allowing a unique STRM mismatch.
+            # V3's episode query requires an exact path. Query the season first,
+            # then filter episode and full version path (STRM extension allowed).
             rows = [r for r in rows if r.episodes == f"E{episode}"]
             rows = self.__select_version(rows, media_path)
+        else:
+            # Series/season IDs identify a work, not a version or library.
+            # Restrict candidates to literal descendants of the deleted directory.
+            rows = self.__select_directory(rows, media_path)
         return msg, [r for r in rows if self.__eligible(r)]
 
     def handle_torrent(self, type: str, src: str, torrent_hash: str):
