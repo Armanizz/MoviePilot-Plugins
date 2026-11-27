@@ -1,6 +1,7 @@
 import os
 import re
 import posixpath
+import stat
 import shutil
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ class MediaSyncDelStrm(_PluginBase):
     # 插件图标
     plugin_icon = ""
     # 插件版本
-    plugin_version = "10.0.1"
+    plugin_version = "10.0.2"
     # 插件作者
     plugin_author = "Armanizz"
     # 作者主页
@@ -803,10 +804,15 @@ class MediaSyncDelStrm(_PluginBase):
             logger.warning(f"{media_name} 删除路径无效或映射不明确，跳过同步删除")
             return
 
-        # 兼容重新整理的场景
-        if Path(media_path).exists():
-            logger.warn(f"转移路径 {media_path} 未被删除或重新生成，跳过处理")
+        # 整剧/整季事件的目录可能仍有其他版本，不能仅凭目录存在就退出。
+        # 必须先确认本地目录可读，再逐条确认整理目标已删除。
+        group = self.__is_group_scope(media_type, episode_num)
+        anchor, scope_state = self.__deletion_anchor(media_path, group)
+        if not anchor or (not group and scope_state != "missing"):
+            logger.warning(f"删除路径 {media_path} 仍存在或无法可靠访问，跳过同步删除；请检查挂载和路径映射")
             return
+        if group and scope_state == "directory":
+            logger.info(f"删除目录 {media_path} 仍存在，进入逐文件核验模式（保留其他版本）")
 
         # 查询转移记录
         msg, transfer_history = self.__get_transfer_his(media_type=media_type,
@@ -821,11 +827,14 @@ class MediaSyncDelStrm(_PluginBase):
                 f"{media_type} {media_name} 未获取到可删除数据，请检查路径映射是否配置错误，请检查tmdbid获取是否正确")
             return
 
-        if delete_time:
-            dated = [h for h in transfer_history if h.date]
-            latest_his = max(dated, key=lambda x: x.date) if dated else None
-            if latest_his and delete_time < latest_his.date:
-                logger.warn(f"忽略删除 {msg}, 整理时间: {latest_his.date}, 发生在删除事件: {delete_time} 之后")
+        # 若目录仍在而所有候选均不可见（例如断开的挂载暴露出空目录），
+        # 单凭一个目录事件无法区分真实删除与存储异常。至少找到一个仍可见的
+        # 对应媒体文件作为当前目录视图的旁证；完整消失的目录走独立校验。
+        witness = None
+        if group and scope_state == "directory":
+            witness = self.__find_live_witness(transfer_history, media_path, anchor)
+            if not witness:
+                logger.warning(f"目录 {media_path} 仍在但无可确认的存留媒体，无法区分全部删除与路径/挂载异常，保留整理记录")
                 return
 
         logger.info(f"开始同步删除 {msg}, 获取到 {len(transfer_history)} 条转移记录")
@@ -836,6 +845,12 @@ class MediaSyncDelStrm(_PluginBase):
         error_cnt = 0
         image = 'https://emby.media/notificationicon.png'
         deleted_count = 0
+        # 同一目录内同名且后缀不同的 STRM/视频，或映射后路径相同的多条
+        # 历史，无法从整组事件区分版本。保留不明确的路径，不猜测分辨率。
+        ambiguous = self.__ambiguous_paths(transfer_history)
+        # 整组目录仍在时，若可见媒体的文件名根本不在候选记录里，说明
+        # 可能有改名或不同 STRM 布局。缺失记录不能仅凭路径推断为已删。
+        known_stems = {self.__stem_key(r.dest).casefold() for r in transfer_history if r.dest}
         for transferhis in transfer_history:
             title = transferhis.title
             if not title or title not in media_name:
@@ -848,10 +863,29 @@ class MediaSyncDelStrm(_PluginBase):
                     transferhis.dest, media_path, media_type, episode_num):
                 logger.warning(f"记录 {transferhis.id} 不在确认的删除范围内，跳过")
                 continue
-            image = transferhis.image or image
-            year = transferhis.year
+            # 时间保护逐条判断，较新的保留版本不应阻断其他已删除版本。
+            if delete_time and (not transferhis.date or delete_time < transferhis.date):
+                logger.info(f"记录 {transferhis.id} 整理时间晚于删除事件或时间未知，保留")
+                continue
+            if self.__normalized_path(transferhis.dest) in ambiguous:
+                logger.warning(f"记录 {transferhis.id} 存在同路径或 STRM 同名歧义，保留")
+                continue
+            # 在真正删除记录前重新读取数据库、重新检查当前文件状态；
+            # 不把查询时的候选或早先的不存在结果当成删除凭证。
+            current = self._transferhis.get(transferhis.id)
+            if not current or not self.__same_record(transferhis, current):
+                logger.info(f"记录 {transferhis.id} 已变化或不存在，跳过")
+                continue
+            current_anchor, current_scope = self.__deletion_anchor(media_path, group)
+            if (not current_anchor or current_scope != scope_state or
+                    (witness and self.__entry_state(witness, current_anchor) != "present") or
+                    not self.__record_missing(current, media_path, current_anchor, group, known_stems)):
+                logger.info(f"记录 {transferhis.id} 目标文件仍存在或删除状态不明确，保留：{transferhis.dest}")
+                continue
+            image = current.image or image
+            year = current.year
 
-            # 0、删除转移记录
+            # 0、只删除已通过逐文件核验的整理记录
             self._transferhis.delete(transferhis.id)
             if self._transferhis.get(transferhis.id) is not None:
                 logger.warning(f"V3 did not delete transfer history {transferhis.id}; skip related file operations")
@@ -860,6 +894,11 @@ class MediaSyncDelStrm(_PluginBase):
 
             # 删除种子任务
             if self._del_source:
+                # 部分整剧/整季删除仅清理历史，源文件或种子可能仍被同目录的
+                # 其他版本共享。目录完整删除且仍可核验时才沿用原源文件逻辑。
+                if group and (scope_state != "missing" or current_scope != "missing"):
+                    logger.info(f"记录 {transferhis.id} 属于同目录部分删除，仅清理整理历史，保留源文件和下载任务")
+                    continue
                 target = self.__normalized_path(media_path)
                 dest = self.__normalized_path(transferhis.dest)
                 group = self.__is_group_scope(media_type, episode_num)
@@ -871,10 +910,13 @@ class MediaSyncDelStrm(_PluginBase):
                     continue
                 # 1、直接删除源文件
                 if transferhis.src and Path(transferhis.src).suffix in settings.RMT_MEDIAEXT:
-                    # 删除硬链接文件和源文件
-                    if Path(transferhis.dest).exists():
-                        Path(transferhis.dest).unlink(missing_ok=True)
-                        self.__remove_parent_dir(Path(transferhis.dest))
+                    # 若目标重新出现或挂载状态变化，不主动删除目标或源文件。
+                    # Emby 删除事件只授权清理已经消失的目标，不能删除新整理文件。
+                    final_anchor, final_scope = self.__deletion_anchor(media_path, group)
+                    if (not final_anchor or final_scope != "missing" or
+                            not self.__record_missing(current, media_path, final_anchor, group, known_stems)):
+                        logger.warning(f"记录 {transferhis.id} 删除状态已变化，保留源文件和下载任务")
+                        continue
                     if Path(transferhis.src).exists():
                         logger.info(f"源文件 {transferhis.src} 开始删除")
                         Path(transferhis.src).unlink(missing_ok=True)
@@ -1133,6 +1175,9 @@ class MediaSyncDelStrm(_PluginBase):
             return []
         exact = [r for r in rows if self.__normalized_path(r.dest) == target]
         if exact:
+            if any(self.__same_strm_stem(r.dest, target) for r in rows):
+                logger.warning(f"删除路径 {target} 存在同名 STRM/视频整理记录，保留不明确版本")
+                return []
             return exact
         same_stem = [r for r in rows if self.__same_strm_stem(r.dest, target)]
         distinct = {self.__normalized_path(r.dest) for r in same_stem}
@@ -1152,6 +1197,233 @@ class MediaSyncDelStrm(_PluginBase):
         if rows and not selected:
             logger.warning(f"删除目录 {target} 未匹配到整理记录，请检查媒体库路径映射")
         return selected
+
+    @classmethod
+    def __local_path(cls, value):
+        """Filesystem verification is restricted to native local absolute POSIX paths."""
+        path = cls.__normalized_path(value)
+        if not cls.__usable_target(path) or not path.startswith("/") or path.startswith("//"):
+            return ""
+        return path
+
+    @staticmethod
+    def __directory_entries(path):
+        """Return a fresh directory listing, or None on any ambiguity or I/O error.
+
+        Do not follow directory symlinks: a broken/remapped link is not deletion
+        evidence. File symlinks, including dangling ones, count as present.
+        """
+        try:
+            for part in reversed(Path(path).parents):
+                if not stat.S_ISDIR(os.lstat(part).st_mode):
+                    return None
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                return None
+            with os.scandir(path) as entries:
+                return {entry.name for entry in entries}
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
+    def __entry_state(cls, path, anchor):
+        """Return present/directory/missing/unknown within a readable local anchor.
+
+        An absent name in a readable directory must also produce ENOENT from
+        lstat. Permission, stale mounts, invalid paths and symlinks in ancestor
+        directories are not evidence of absence.
+        """
+        path, anchor = cls.__local_path(path), cls.__local_path(anchor)
+        if not path or not anchor or not (path == anchor or cls.__is_descendant(path, anchor)):
+            return "unknown"
+        entries = cls.__directory_entries(anchor)
+        if entries is None:
+            return "unknown"
+        if path == anchor:
+            return "directory"
+        parent = anchor
+        parts = path[len(anchor.rstrip("/")):].lstrip("/").split("/")
+        for i, name in enumerate(parts):
+            child = posixpath.join(parent, name)
+            last = i == len(parts) - 1
+            try:
+                info = os.lstat(child)
+            except FileNotFoundError:
+                # A case-insensitive collision or inconsistent listing is unsafe.
+                if any(entry.casefold() == name.casefold() for entry in entries):
+                    return "unknown"
+                return "missing"
+            except (OSError, ValueError):
+                return "unknown"
+            if name not in entries:
+                return "unknown"
+            if last:
+                if stat.S_ISDIR(info.st_mode):
+                    return "directory" if cls.__directory_entries(child) is not None else "unknown"
+                return "present"
+            if not stat.S_ISDIR(info.st_mode):
+                return "unknown"
+            entries = cls.__directory_entries(child)
+            if entries is None:
+                return "unknown"
+            parent = child
+        return "unknown"
+
+    def __deletion_anchor(self, target, group):
+        """Check the event's local scope with conservative accessibility checks.
+
+        A readable parent is required; if an individual file's enclosing movie
+        directory was removed, allow one additional parent, not an arbitrary
+        walk to /. For a group event, do not infer deletion if its parent is
+        missing/inaccessible. A vanished directory under a readable parent is
+        accepted only in the current filesystem view.
+        """
+        target = self.__local_path(target)
+        if not target:
+            return "", "unknown"
+        # The destination of any matching explicit mapping must be visible.
+        # This rejects a missing mapped library root rather than walking above it.
+        if self._library_path:
+            for line in self._library_path.splitlines():
+                if not line.strip():
+                    continue
+                match = re.fullmatch(r"((?:[A-Za-z]:)?[^:]+):((?:[A-Za-z]:)?[^:]+)", line.strip())
+                if not match:
+                    return "", "unknown"
+                dest = self.__normalized_path(match.group(2).strip())
+                if target == dest or self.__is_descendant(target, dest):
+                    if target == dest or self.__directory_entries(dest) is None:
+                        return "", "unknown"
+        parent = posixpath.dirname(target)
+        if not self.__local_path(parent):
+            return "", "unknown"
+        if self.__directory_entries(parent) is None:
+            if group:
+                return "", "unknown"
+            grandparent = posixpath.dirname(parent)
+            if (not self.__local_path(grandparent) or
+                    self.__entry_state(parent, grandparent) != "missing"):
+                return "", "unknown"
+            parent = grandparent
+        state = self.__entry_state(target, parent)
+        if group:
+            if state == "directory":
+                return target, state
+            if state == "missing":
+                return parent, state
+            return "", "unknown"
+        return (parent, state) if state == "missing" else ("", state)
+
+    @classmethod
+    def __stem_key(cls, value):
+        path = cls.__normalized_path(value)
+        # Keep directory boundaries and case; case-fold only when testing for
+        # ambiguous existing entries, not when selecting a version.
+        return posixpath.splitext(path)[0] if path else ""
+
+    @classmethod
+    def __ambiguous_paths(cls, rows):
+        from collections import Counter
+        paths = [cls.__normalized_path(row.dest) for row in rows]
+        counts = Counter(path for path in paths if path)
+        groups = {}
+        for path in counts:
+            groups.setdefault(cls.__stem_key(path).casefold(), set()).add(path)
+        ambiguous = {path for path, count in counts.items() if count > 1}
+        for group in groups.values():
+            if len(group) > 1 and any(posixpath.splitext(p)[1].lower() == ".strm" for p in group):
+                ambiguous.update(group)
+        return ambiguous
+
+    @staticmethod
+    def __same_record(old, new):
+        # IDs alone are not sufficient if a concurrent reorganization updated
+        # the row. This is a final best-effort check, not a database lock.
+        fields = ("id", "dest", "src", "date", "status", "transfer_task_id", "media_source",
+                  "media_id", "type", "seasons", "episodes", "dest_storage", "src_storage", "download_hash")
+        return all(getattr(old, key, None) == getattr(new, key, None) for key in fields)
+
+    @staticmethod
+    def __media_extensions():
+        extensions = {".strm", ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".flv", ".webm", ".iso", ".rmvb", ".mpg", ".mpeg", ".m4v"}
+        configured = getattr(settings, "RMT_MEDIAEXT", []) or []
+        if isinstance(configured, str):
+            configured = re.split(r"[,;\s]+", configured)
+        extensions.update("." + str(ext).lower().lstrip(".") for ext in configured if ext)
+        return extensions
+
+    def __find_live_witness(self, rows, target, anchor):
+        """Find a still-visible local history file (or its same-stem STRM peer).
+
+        The witness must remain visible before each deletion; an empty folder
+        alone is not proof of a healthy storage view.
+        """
+        media_ext = self.__media_extensions()
+        for row in rows:
+            storage = getattr(row, "dest_storage", None)
+            if (getattr(storage, "value", storage) or "local") != "local":
+                continue
+            dest = self.__local_path(row.dest)
+            if not dest or not self.__is_descendant(dest, target):
+                continue
+            parent = posixpath.dirname(dest)
+            if self.__entry_state(parent, anchor) != "directory":
+                continue
+            entries = self.__directory_entries(parent)
+            if entries is None:
+                continue
+            stem = posixpath.basename(self.__stem_key(dest)).casefold()
+            for name in sorted(entries):
+                name_stem, ext = posixpath.splitext(name)
+                if ext.lower() not in media_ext or name_stem.casefold() != stem:
+                    continue
+                candidate = posixpath.join(parent, name)
+                if self.__entry_state(candidate, anchor) == "present":
+                    return candidate
+        return None
+
+    def __record_missing(self, row, target, anchor, group, known_stems):
+        if not self.__eligible(row):
+            return False
+        # A cloud storage ID does not imply a readable local path.
+        storage = getattr(row, "dest_storage", None)
+        if (getattr(storage, "value", storage) or "local") != "local":
+            return False
+        dest = self.__local_path(row.dest)
+        if not dest or not self.__path_matches_scope(dest, target, "series" if group else "movie", None):
+            return False
+        media_ext = self.__media_extensions()
+        if posixpath.splitext(dest)[1].lower() not in media_ext:
+            return False
+        if self.__entry_state(dest, anchor) != "missing":
+            return False
+        parent = posixpath.dirname(dest)
+        parent_state = self.__entry_state(parent, anchor)
+        if parent_state == "missing":
+            # The whole subdirectory is gone from the verified parent; no
+            # same-stem STRM counterpart can remain there in the current view.
+            return self.__entry_state(dest, anchor) == "missing"
+        if parent_state != "directory":
+            return False
+        entries = self.__directory_entries(parent)
+        if entries is None:
+            return False
+        stem = posixpath.basename(self.__stem_key(dest)).casefold()
+        for name in entries:
+            name_stem, ext = posixpath.splitext(name)
+            if ext.lower() not in media_ext:
+                continue
+            # Same full filename stem with a surviving STRM or other media
+            # extension may represent this record; never guess from resolution.
+            if name_stem.casefold() == stem:
+                return False
+            # A group event contains no individual file paths. If the actual
+            # files do not correspond to our history names, a renamed STRM or
+            # unmapped library is possible. Keep missing histories here.
+            if group and posixpath.join(parent, name_stem).casefold() not in known_stems:
+                logger.warning(f"目录 {parent} 存在未对应整理记录的媒体 {name}，跳过不明确的记录")
+                return False
+        # Check the exact target one more time after enumerating counterparts.
+        return self.__entry_state(dest, anchor) == "missing"
 
     def __get_transfer_his(self, media_type: str, media_name: str, media_path: str,
                            tmdb_id: int, season_num: str, episode_num: str):
@@ -1187,7 +1459,7 @@ class MediaSyncDelStrm(_PluginBase):
             rows = self._transferhis.get_by(media_source=MediaSource.TMDB,
                                             media_id=identity, mtype=MediaType.MOVIE.value,
                                             match_all_versions=True)
-            return msg, [r for r in self.__select_version(rows or [], media_path) if self.__eligible(r)]
+            return msg, self.__select_version(rows or [], media_path)
         msg = f"\u5267\u96c6 {media_name} {identity}"
         if season is not None:
             msg += f" S{season}"
@@ -1207,7 +1479,7 @@ class MediaSyncDelStrm(_PluginBase):
             source, identity = next(iter(keys))
             if source != MediaSource.TMDB.value or not identity.isascii() or not identity.isdigit() or int(identity) <= 0:
                 return msg, []
-            return msg, [r for r in rows if self.__eligible(r)]
+            return msg, rows
         kwargs = dict(media_source=MediaSource.TMDB, media_id=identity, mtype=MediaType.TV.value)
         if season is not None:
             kwargs["season"] = f"S{season}"
@@ -1221,7 +1493,7 @@ class MediaSyncDelStrm(_PluginBase):
             # Series/season IDs identify a work, not a version or library.
             # Restrict candidates to literal descendants of the deleted directory.
             rows = self.__select_directory(rows, media_path)
-        return msg, [r for r in rows if self.__eligible(r)]
+        return msg, rows
 
     def handle_torrent(self, type: str, src: str, torrent_hash: str):
         """
